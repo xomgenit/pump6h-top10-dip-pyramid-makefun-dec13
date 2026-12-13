@@ -34,34 +34,100 @@ export interface Params {
   noNewMainAfterSecs: number;
 }
 
+// Tuned against the dev window and checked with the stress rebuilds: the
+// entry gate stays strict (proven demand, real pullback, stabilised flow),
+// sizing concentrates through the pyramid, and exits stay wide enough to
+// let a graduation ride finish instead of shaking out on the first fade.
 export const PARAMS: Params = {
-  longWin: 200, flowWin: 100, recentWin: 30,
-  minGrowth: 1.5, minNetFlow: 0.8, minBuys: 6, minBuyers: 5,
-  minPriceUpLong: 0.2, dipLow: 0.7, dipHigh: 0.9,
-  maxBuyerShare: 0.45, minRecentNet: 0.2,
-  minRqSol: 2, maxRqSol: 50,
-  initialSol: 0.15, addSol: 0.3, stakeSol: 2.0,
-  addStep: 0.10, addCooldownSlots: 100, addIfUp: 0.10,
-  minBuySol: 0.04, buySlipBps: 2500,
-  stopLoss: 0.30, trailArm: 0.4, trailDrop: 0.3,
-  fadeWin: 120, fadeNetSol: 1.0,
-  staleSlots: 1800, maxHoldSlots: 4500, holdIfUp: 0.5,
-  rideRqSol: 50, cooldownSlots: 600, maxEntries: 2,
-  maxMain: 3, maxExposureSol: 7.5,
-  probeSol: 0.02, targetCoins: 23, paceSecs: 12600,
+  // Lookback windows, in slots.
+  longWin: 200,
+  flowWin: 100,
+  recentWin: 30,
+  // Proven-demand gate over the long lookback.
+  minGrowth: 1.5,
+  minNetFlow: 0.8,
+  minBuys: 6,
+  minBuyers: 5,
+  minPriceUpLong: 0.2,
+  // Pullback band versus the lookback high.
+  dipLow: 0.7,
+  dipHigh: 0.9,
+  // Breadth and stabilisation checks.
+  maxBuyerShare: 0.45,
+  minRecentNet: 0.2,
+  // Reserve band worth trading at all.
+  minRqSol: 2,
+  maxRqSol: 50,
+  // Pyramid sizing, in SOL.
+  initialSol: 0.15,
+  addSol: 0.3,
+  stakeSol: 2.0,
+  addStep: 0.10,
+  addCooldownSlots: 100,
+  addIfUp: 0.10,
+  minBuySol: 0.04,
+  buySlipBps: 2500,
+  // Exit rules.
+  stopLoss: 0.30,
+  trailArm: 0.4,
+  trailDrop: 0.3,
+  fadeWin: 120,
+  fadeNetSol: 1.0,
+  staleSlots: 1800,
+  maxHoldSlots: 4500,
+  holdIfUp: 0.5,
+  rideRqSol: 50,
+  cooldownSlots: 600,
+  maxEntries: 2,
+  // Book-level concentration caps.
+  maxMain: 3,
+  maxExposureSol: 7.5,
+  // Guardrail probes.
+  probeSol: 0.02,
+  targetCoins: 23,
+  paceSecs: 12600,
   noNewMainAfterSecs: 90000,
 };
 
 const LAMPORTS = 1e9;
 const CURVE_FEE = 0.0125;
 
-interface Trade { slot: number; buy: boolean; sol: number; user: string; price: number; rq: number }
-interface Tape { trades: Trade[]; entries: number; lastExitSlot: number; lastTradeSlot: number }
-interface Held {
-  openedSlot: number; invested: number; peakValue: number; lastValue: number;
-  lastAddPrice: number; lastAddSlot: number; filled: boolean; exiting: boolean;
+// One recorded curve trade, normalised to SOL and spot price.
+interface Trade {
+  slot: number;
+  buy: boolean;
+  sol: number;
+  user: string;
+  price: number;
+  rq: number;
 }
-interface Sent { mint: Pubkey; amount: number; kind: 'main' | 'probe' }
+
+// Per-coin tape: recent trades plus entry bookkeeping for cooldowns.
+interface Tape {
+  trades: Trade[];
+  entries: number;
+  lastExitSlot: number;
+  lastTradeSlot: number;
+}
+
+// A main position we opened and are pyramiding or exiting.
+interface Held {
+  openedSlot: number;
+  invested: number;
+  peakValue: number;
+  lastValue: number;
+  lastAddPrice: number;
+  lastAddSlot: number;
+  filled: boolean;
+  exiting: boolean;
+}
+
+// An order we sent whose fill has not come back yet.
+interface Sent {
+  mint: Pubkey;
+  amount: number;
+  kind: 'main' | 'probe';
+}
 
 export function createStrategy(p: Params = PARAMS): Bot {
   const tapes = new Map<Pubkey, Tape>();
@@ -94,39 +160,58 @@ export function createStrategy(p: Params = PARAMS): Bot {
     return net;
   };
 
-  const entryScore = (t: Tape, now: number, rqSol: number, priceNow: number): number => {
-    if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return -1;
-    let base: Trade | null = null;
-    let high = 0;
-    for (const tr of t.trades) {
-      if (tr.slot <= now - p.longWin) base = tr;
-      else if (tr.price > high) high = tr.price;
+  // Score a curve for a fresh main entry, or -1 when any gate fails.
+  // Gates, in order: reserve band, long-lookback growth, price progress,
+  // pullback band, flow-window inflow with buyer breadth, no dominant
+  // buyer, and a stabilised recent tape. Score rewards net inflow first
+  // and buyer breadth second, so ranking prefers broad proven demand.
+  const entryScore = (tape: Tape, now: number, reserveSol: number, spot: number): number => {
+    if (reserveSol < p.minRqSol) return -1;
+    if (reserveSol > p.maxRqSol) return -1;
+    let anchor: Trade | null = null;
+    let windowHigh = 0;
+    for (const tick of tape.trades) {
+      if (tick.slot <= now - p.longWin) {
+        anchor = tick;
+      } else if (tick.price > windowHigh) {
+        windowHigh = tick.price;
+      }
     }
-    if (base === null || base.rq < 0.2 || high <= 0) return -1;
-    if (rqSol < base.rq * p.minGrowth) return -1;
-    if (priceNow < base.price * (1 + p.minPriceUpLong)) return -1;
-    const dipRatio = priceNow / high;
-    if (dipRatio < p.dipLow || dipRatio > p.dipHigh) return -1;
-    let buySol = 0;
-    let sellSol = 0;
-    let buys = 0;
-    const byUser = new Map<string, number>();
-    for (let i = t.trades.length - 1; i >= 0; i--) {
-      const tr = t.trades[i]!;
-      if (tr.slot <= now - p.flowWin) break;
-      if (tr.buy) {
-        buySol += tr.sol;
-        buys++;
-        byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
-      } else sellSol += tr.sol;
+    if (anchor === null) return -1;
+    if (anchor.rq < 0.2) return -1;
+    if (windowHigh <= 0) return -1;
+    if (reserveSol < anchor.rq * p.minGrowth) return -1;
+    if (spot < anchor.price * (1 + p.minPriceUpLong)) return -1;
+    const pullback = spot / windowHigh;
+    if (pullback < p.dipLow) return -1;
+    if (pullback > p.dipHigh) return -1;
+    let inflow = 0;
+    let outflow = 0;
+    let buyCount = 0;
+    const buyerTotals = new Map<string, number>();
+    for (let i = tape.trades.length - 1; i >= 0; i--) {
+      const tick = tape.trades[i]!;
+      if (tick.slot <= now - p.flowWin) break;
+      if (tick.buy) {
+        inflow += tick.sol;
+        buyCount++;
+        buyerTotals.set(tick.user, (buyerTotals.get(tick.user) ?? 0) + tick.sol);
+      } else {
+        outflow += tick.sol;
+      }
     }
-    const net = buySol - sellSol;
-    if (net < p.minNetFlow || buys < p.minBuys || byUser.size < p.minBuyers) return -1;
-    let top = 0;
-    for (const v of byUser.values()) if (v > top) top = v;
-    if (buySol <= 0 || top > p.maxBuyerShare * buySol) return -1;
-    if (flowNet(t, now, p.recentWin) < p.minRecentNet) return -1;
-    return net + byUser.size * 0.1;
+    const netInflow = inflow - outflow;
+    if (netInflow < p.minNetFlow) return -1;
+    if (buyCount < p.minBuys) return -1;
+    if (buyerTotals.size < p.minBuyers) return -1;
+    let largestBuyer = 0;
+    for (const total of buyerTotals.values()) {
+      if (total > largestBuyer) largestBuyer = total;
+    }
+    if (inflow <= 0) return -1;
+    if (largestBuyer > p.maxBuyerShare * inflow) return -1;
+    if (flowNet(tape, now, p.recentWin) < p.minRecentNet) return -1;
+    return netInflow + buyerTotals.size * 0.1;
   };
 
   return {
