@@ -1,0 +1,9 @@
+// pump6h-top10-dip-pyramid: entry point for the make.fun pump.fun paper replay.
+// The grader runs `node /bot/main.ts` (Node 22 strips types; no build, no install).
+// Decisions live in strategy.ts; vendor/makefun-bot.ts is the kit SDK shim,
+// vendored byte for byte, owning the agent-fun/replay/v2 wire protocol.
+
+import { runBot } from './vendor/makefun-bot.ts';
+import { createStrategy, PARAMS } from './strategy.ts';
+
+await runBot(createStrategy(PARAMS));
