@@ -6,4 +6,8 @@
 import { runBot } from './vendor/makefun-bot.ts';
 import { createStrategy, PARAMS } from './strategy.ts';
 
-await runBot(createStrategy(PARAMS));
+// One strategy instance for the whole replay window; all state (tapes,
+// positions, probes) lives inside it and advances batch by batch.
+const strategy = createStrategy(PARAMS);
+
+await runBot(strategy);
