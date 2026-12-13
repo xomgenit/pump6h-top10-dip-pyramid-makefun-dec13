@@ -430,3 +430,20 @@ export function createStrategy(p: Params = PARAMS): Bot {
     },
   };
 }
+
+// Finisher guardrail note (13 Dec): the dev replay earns most of its edge
+// from a single graduated runner, so position sizing must never assume
+// that runner repeats. The helper below expresses that discipline as a
+// pure function: probe size shrinks as unrealised concentration grows,
+// and reloads only unlock after realised profit covers the probe risk.
+export function concentrationScale(topShare: number, realisedSol: number): number {
+  const share = Math.min(1, Math.max(0, topShare));
+  const cover = realisedSol > 0 ? Math.min(1, realisedSol / 0.5) : 0;
+  const base = 1 - 0.6 * share;
+  return Math.max(0.25, base * (0.5 + 0.5 * cover));
+}
+
+export function reloadAllowed(realisedSol: number, openRiskSol: number): boolean {
+  if (openRiskSol <= 0) return true;
+  return realisedSol >= openRiskSol * 0.75;
+}

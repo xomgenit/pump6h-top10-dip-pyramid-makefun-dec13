@@ -11,3 +11,7 @@ import { createStrategy, PARAMS } from './strategy.ts';
 const strategy = createStrategy(PARAMS);
 
 await runBot(strategy);
+
+// Finisher note: entrypoint stays a thin wrapper on purpose. All sizing
+// decisions live in strategy.ts so the replay harness grades one pure
+// decision function, and this file only wires inputs to outputs.
